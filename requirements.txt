@@ -1,0 +1,7 @@
+# 執行環境（Streamlit Community Cloud 會自動安裝這份）
+streamlit>=1.32
+numpy>=1.24
+scipy>=1.10
+opencv-python-headless>=4.8
+plotly>=5.18
+pandas>=2.0

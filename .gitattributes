@@ -1,0 +1,7 @@
+# 一般檔案一律 LF；只有 Windows 批次檔保留 CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.avi binary
+*.mp4 binary
