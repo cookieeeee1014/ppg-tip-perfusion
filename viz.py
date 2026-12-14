@@ -55,14 +55,15 @@ def recovery_fig(r: dict) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=rec["t"], y=rec["r"], mode="lines",
                              line=dict(color=GREEN, width=2), name="量到的回復度"))
-    fig.add_trace(go.Scatter(x=rec["t"], y=rec["r_fit"], mode="lines",
+    fig.add_trace(go.Scatter(x=rec["t"], y=rec.get("r_fit_norm", rec["r"]), mode="lines",
                              line=dict(color=RED, width=1.6, dash="dash"), name="一階擬合"))
     fig.add_hline(y=0.9, line=dict(color=MUTED, width=1, dash="dot"),
                   annotation_text="90 %", annotation_position="bottom right")
+    tag = "（未完成，僅下限）" if rec.get("censored") else ""
     fig.add_vline(x=rec["qcrt90"], line=dict(color=AMBER, width=1, dash="dot"),
-                  annotation_text=f"qCRT90 = {rec['qcrt90']:.1f} s",
+                  annotation_text=f"qCRT90 = {rec['qcrt90']:.1f} s{tag}",
                   annotation_position="top right")
-    fig.update_layout(title=f"回血曲線（τ = {rec['tau']:.2f} s、R² = {rec['r2']:.3f}）",
+    fig.update_layout(title=f"回血曲線（τ = {rec['tau']:.2f} s、R² = {rec['r2']:.3f}{tag}）",
                       xaxis_title="放開後時間 (s)", yaxis_title="正規化回復度",
                       legend=dict(orientation="h", y=1.12, x=0), **_LAYOUT)
     return fig
