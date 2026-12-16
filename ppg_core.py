@@ -2,10 +2,9 @@
 """
 ppg_core.py — 指尖 PPG / qCRT 分析核心
 
-輸入：一段手機錄影（mp4 / avi），依現場 SOP 拍成
-    0 – 15 s   靜止（手指輕貼，量 PI）
-    15 – 20 s  壓白 5 s（qCRT 的起點）
-    20 – 30 s  放開 10 s（量回血曲線）
+輸入：一段手機錄影（mp4 / avi），依現場操作：
+    先讓指尖輕放幾秒（量 PI）→ 用指尖往下壓到秤讀數 500 g（壓白）→ 放開（回血）
+    程式自動找出按壓起點與放開起點，**不要求**精準的 15 / 5 / 10 秒。
 
 輸出：時間序列、PI、心率、qCRT90，以及兩手比較後的燈號。
 
@@ -42,9 +41,9 @@ CFG = {
     "sat_lo": 15,         # 過暗
     "sat_frac": 0.15,     # 爆掉或全黑的像素超過 15% → 要求重拍
     "band": (0.7, 4.0),   # Hz，對應心率 42–240 bpm
-    "rest_sec": 15.0,     # 靜止期長度
-    "press_sec": 5.0,     # 壓白長度
-    "release_sec": 10.0,  # 放開後錄多久
+    "rest_sec": 15.0,     # 按壓前最多取幾秒當靜止段（建議至少 5 秒）
+    "press_sec": 5.0,     # 建議壓白長度（只當提示，不再用來硬對齊）
+    "release_sec": 10.0,  # 建議放開後錄多久（程式會用到片尾，自動裁切）
     "min_fps": 24.0,      # 低於這個 frame rate 會漏掉脈波
 }
 
@@ -203,66 +202,89 @@ def rhythm_stats(x_filt: np.ndarray, fs: float) -> dict:
     return out
 
 
-def detect_press(t: np.ndarray, sig: np.ndarray, cfg: dict = CFG) -> tuple[int, int]:
+def _detect_press_detail(t: np.ndarray, sig: np.ndarray, cfg: dict = CFG) -> dict | None:
     """
-    自動找「壓白」區間（回傳幀索引 start, end，end 不含）。
+    自動找「壓白」事件。只認變亮（指尖被壓 → 血被擠走 → 更透光 → 亮度上升），
+    不假設 15 / 5 / 10 秒，起點與放開點都由訊號決定。
 
-    做法：把訊號平滑、扣掉開頭 3 秒的基準，然後在「長度固定 5 秒」的視窗上
-    掃一遍，找平均偏移量最大的位置（壓白會是持續 5 秒的平台，短暫的雜訊不會贏）。
-    找不到合理結果時，退回「15 秒 → 20 秒」的固定位置。
+    回傳 dict：p0（壓白起點）、p1（放開起點＝回血起點）、base、plateau、step；
+    找不到回 None。
     """
     fs = 1.0 / float(t[1] - t[0])
     n = len(sig)
-    x = medfilt(sig, kernel_size=(int(round(0.4 * fs)) | 1))
-    base = np.median(x[: max(int(3 * fs), 3)])
-    x = x - base
+    if n < max(4, int(1.0 * fs)):
+        return None
+    k = int(round(0.4 * fs)) | 1
+    x = medfilt(sig, kernel_size=(k,))
+    n_base = max(int(round(3.0 * fs)), 3)
+    base = float(np.median(x[: min(n, n_base)]))
+    d = x - base
+    peak = float(d.max())
+    if not np.isfinite(peak) or peak <= 1e-6:
+        return None
 
-    dur = int(round(cfg["press_sec"] * fs))
-    lo = int(round(3 * fs))
-    hi = n - dur - int(round(2 * fs))
-    if hi <= lo:
-        i0 = min(int(round(cfg["rest_sec"] * fs)), max(0, n - dur - 1))
-        return i0, min(i0 + dur, n)
+    # 1) 高於 60% 峰值的連續段（至少 1 秒），取面積最大者＝壓白平台
+    thr = 0.6 * peak
+    idx = np.where(d >= thr)[0]
+    if len(idx) == 0:
+        return None
+    runs, a0, prev = [], int(idx[0]), int(idx[0])
+    for i in idx[1:]:
+        i = int(i)
+        if i == prev + 1:
+            prev = i
+            continue
+        runs.append((a0, prev))
+        a0 = prev = i
+    runs.append((a0, prev))
+    min_len = max(1, int(round(1.0 * fs)))
+    runs = [rb for rb in runs if rb[1] - rb[0] + 1 >= min_len]
+    if not runs:
+        return None
+    a, b = max(runs, key=lambda rb: float(np.sum(d[rb[0]: rb[1] + 1])))
+    plateau = float(np.median(x[a: b + 1]))
+    step = plateau - base
+    if not np.isfinite(step) or step <= 1e-6:
+        return None
 
-    # 滑動平均（累積和，O(n)）
-    c = np.concatenate([[0.0], np.cumsum(x)])
-    step = (c[dur:] - c[:-dur]) / dur          # step[i] = mean(x[i:i+dur])
-    seg = step[lo:hi]
-    if len(seg) == 0:
-        return lo, lo + dur
-    i_best = lo + int(np.argmax(np.abs(seg)))
+    # 2) 壓白起點：從平台往回走，直到低於 8% 幅度
+    p0 = a
+    tol0 = 0.08 * step
+    while p0 > 0 and d[p0 - 1] > tol0:
+        p0 -= 1
 
-    # 用半高把起點收緊（壓白是方形波，收邊比固定 5 秒準）
-    half = 0.5 * abs(step[i_best])
-    a = i_best
-    while a > lo and abs(x[a]) > half:
-        a -= 1
+    # 3) 放開起點＝壓白平台最後一次還在 P − 5% 幅度以上的點
+    #    （壓白中間可能會有小凹陷／手指微動，不能取「第一次掉下去」）
+    b_ext = min(n - 1, b + int(round(0.5 * fs)))
+    above = np.where(x[a: b_ext + 1] >= plateau - 0.05 * step)[0]
+    if len(above) == 0:
+        return None
+    r = int(a + above[-1] + 1)
+    r = min(r, n - 1)
+    if r <= p0 + 2:
+        return None
+    return {
+        "p0": int(p0), "p1": int(r),
+        "base": base, "plateau": plateau, "step": float(step),
+        "peak": peak, "a": int(a), "b": int(b),
+    }
 
-    # 終點＝「放開」那一瞬間。壓白是平台，真的放開會在 0.1–0.4 秒內掉掉一大段，
-    # 所以只有在找到「夠陡的邊」時才採用；否則退回 SOP 的固定 5 秒。
-    # （有些錄影放開是漸進的，硬抓最大斜率會抓到脈波，這是實測踩過的坑。）
-    dur_guess = a + dur
-    w0 = a + int(0.5 * dur)
-    w1 = min(n - 2, a + int(1.8 * dur))
-    b = dur_guess
-    if w1 > w0 + 2:
-        d = np.abs(np.diff(x[w0:w1]))
-        k = int(np.argmax(d))
-        plateau = abs(step[i_best]) + 1e-9
-        if d[k] >= 0.08 * plateau:      # 一格掉 8 % 以上 = 真正的邊
-            b = w0 + k
-    if b <= a + 2:
-        b = dur_guess
-    return int(a), int(min(b, n))
+
+def detect_press(t: np.ndarray, sig: np.ndarray, cfg: dict = CFG) -> tuple[int, int]:
+    """回傳 (壓白起點, 放開起點) 的幀索引；找不到時回 (0, 0)。"""
+    det = _detect_press_detail(t, sig, cfg)
+    if det is None:
+        return 0, 0
+    return det["p0"], det["p1"]
 
 
 def split_segments(t: np.ndarray, sig: np.ndarray, press: tuple[int, int], cfg: dict = CFG):
-    """回傳 (靜止段, 壓白段, 回血段) 的切片索引。"""
+    """回傳 (靜止段, 壓白段, 回血段) 的切片索引。
+    靜止段：按壓前最多 rest_sec 秒；回血段：放開後到片尾（擬合時會自動裁切）。"""
     fs = 1.0 / float(t[1] - t[0])
     p0, p1 = press
     r0 = max(0, p0 - int(round(cfg["rest_sec"] * fs)))
-    rel_end = min(len(sig), p1 + int(round(cfg["release_sec"] * fs)))
-    return slice(r0, p0), slice(p0, p1), slice(p1, rel_end)
+    return slice(r0, p0), slice(p0, p1), slice(p1, len(sig))
 
 
 # ---------------------------------------------------------------- 指標
@@ -290,84 +312,131 @@ def perfusion_index(i_rest: np.ndarray, fs: float, cfg: dict = CFG) -> dict:
     }
 
 
-def recovery_curve(i_sig: np.ndarray, segs, fs: float) -> dict | None:
+def recovery_curve(i_sig: np.ndarray, segs, fs: float,
+                   i_base: float | None = None,
+                   i_blanch: float | None = None) -> dict | None:
     """
-    把回血段正規化成 R(t) ∈ [0, 1] 並擬合一階模型（漸近線自由）。
+    把回血段（放開後）擬合一階回復模型，輸出 qCRT90。
 
-        B  = 壓白時最極端的亮度（被擠乾血的那一點）
-        Y0 = 放開瞬間的亮度
-        C  = 回血完成後的穩定亮度（**不強制等於按壓前的基準**）
-        R(t) = (I(t) − Y0) / (C − Y0)
-        qCRT90 = τ · ln 10 ≈ 2.303 τ
+        P  = 壓白平台亮度（i_blanch，放開瞬間的亮度）
+        C  = 回血完成後的穩定亮度（自由擬合，不必等於按壓前基準）
+        y(t) = C + (P − C)·exp(−max(t − t0, 0)/τ)
+        qCRT90 = τ · ln 10 ≈ 2.303 τ        （t0 另外回報）
 
-    為什麼 C 要放自由：手指被壓過之後，常常停在跟按壓前「略微不同的位置」，
-    回血後的亮度就跟著偏移。硬把舊基準當成 1，整條曲線會歪掉、τ 被拉長，
-    甚至像實測那樣直接擬合失敗。放自由之後，C 就是資料自己說的終點；
-    C 跟舊基準差多少，另外用 baseline_shift 回報（>0.25 就代表按壓改變了位置）。
+    與舊版相比：
+      - 視窗自動裁切：剪尾 0.3 s、切掉穩定期之後的位移/干擾、找到穩定後就停。
+      - C 限制在「視窗尾段中位數 ±15% 壓白幅度」內（避免不可辨識的超長 τ）。
+      - 不再用「放開後前 2.5 秒最暗點」跳過回血（那會把慢放的回血整個切掉）。
+    i_base / i_blanch 可由事件偵測直接傳入；不傳就從靜止段/壓白段自己估。
     """
     s_rest, s_press, s_rel = segs
-    i_base = float(np.median(i_sig[s_rest][-int(3 * fs):]))
-    press = i_sig[s_press]
-    rel = i_sig[s_rel]
+    rest = np.asarray(i_sig[s_rest], dtype=float)
+    press = np.asarray(i_sig[s_press], dtype=float)
+    rel = np.asarray(i_sig[s_rel], dtype=float)
     if len(press) < 3 or len(rel) < max(5, int(1.5 * fs)):
         return None
 
-    # 壓白是往哪邊偏？取偏得最多的那一點當 0 %
-    dev = press - i_base
-    sign = 1.0 if abs(dev.max()) >= abs(dev.min()) else -1.0
-    b_ext = press[sign * dev >= 0]
-    if len(b_ext) == 0:
+    if i_base is None:
+        i_base = float(np.median(rest[-max(1, int(3 * fs)):]))
+    if i_blanch is None:
+        dev = press - i_base
+        sign = 1.0 if abs(dev.max()) >= abs(dev.min()) else -1.0
+        b_ext = press[sign * dev >= 0]
+        if len(b_ext) == 0:
+            return None
+        i_blanch = float(np.percentile(b_ext, 95 if sign > 0 else 5))
+    i_base = float(i_base)
+    i_blanch = float(i_blanch)
+    step = i_blanch - i_base
+    if abs(step) < 1e-6:
         return None
-    i_blanch = float(np.percentile(b_ext, 95 if sign > 0 else 5))
-
-    span = i_base - i_blanch
-    if abs(span) < 1e-6:
-        return None
+    direction = 1.0 if step > 0 else -1.0   # 回復時亮度變化的方向（壓白變亮→往下降）
+    amp = abs(step)
 
     # 尾巴 0.3 秒常是手離開畫面／碰到手機，剪掉
-    rel = rel[: max(6, len(rel) - int(0.3 * fs))]
+    if len(rel) > max(6, int(1.0 * fs)):
+        rel = rel[: max(6, len(rel) - int(0.3 * fs))]
 
-    # 放開不是瞬間：手上還有殘壓，亮度會再掉一下才真的開始回血。
-    # 真正的回血起點＝放開後 1.5 秒內最暗的那一點（血最多＝最不透光＝最暗）。
-    k = min(len(rel), max(4, int(2.5 * fs)))
-    sm = medfilt(rel[:k], kernel_size=(min(k, 5) | 1))
-    j0 = min(int(np.argmin(sm)), int(0.35 * len(rel)))
-    if j0 > 0:
-        rel = rel[j0:]
-
-    tt = np.arange(len(rel), dtype=float) / fs
-    y0 = float(np.median(rel[: max(1, int(0.2 * fs))]))
-
-    # 一階模型 R(t) = C − (C − Y0)·exp(−(t−t0)/τ)
-    # t0 吸收「放開到真的開始回血」的延遲；C 是自由漸近線。
-    def model(t, t0, tau, c):
-        return c - (c - y0) * np.exp(-np.clip(t - t0, 0.0, None) / tau)
-
-    # 漸近線 C 只給「按壓前的基準」附近一個小窗口：
-    # 完全不設限時，慢速上升的資料可以用「τ 很大 + C 很高」擬合得更好（R² 0.97），
-    # 但那是不可辨識的解，qCRT90 會被算成 40 秒以上。
-    span_abs = abs(span)
-    lo_c = i_base - 0.25 * span_abs
-    hi_c = i_base + 0.10 * span_abs
-    t_max = min(3.0, float(tt[-1]) / 2.0)
-    try:
-        popt, _ = curve_fit(model, tt, rel, p0=[0.0, 2.0, i_base],
-                            bounds=([-1.0, 0.2, lo_c], [t_max, 15.0, hi_c]),
-                            maxfev=20000)
-    except Exception:
+    # 切掉「穩定期之後又出現的移動／干擾」：前 1 秒很平、接著 0.3 秒朝基準方向掉 >10% 幅度
+    y_sm = medfilt(rel, kernel_size=(int(round(0.2 * fs)) | 1,)) if len(rel) > 2 else rel.copy()
+    cut = len(rel)
+    i = int(round(1.5 * fs))
+    win = max(1, int(round(1.0 * fs)))
+    kstep = max(1, int(round(0.3 * fs)))
+    while i < len(rel) - kstep:
+        lo = max(0, i - win)
+        win_rng = float(np.max(y_sm[lo: i + 1]) - np.min(y_sm[lo: i + 1]))
+        move = direction * float(y_sm[i] - y_sm[i + kstep])
+        if win_rng <= 0.10 * amp and move > 0.10 * amp:
+            cut = i
+            break
+        i += 1
+    if cut < len(rel):
+        rel = rel[:cut]
+    if len(rel) < max(5, int(0.8 * fs)):
         return None
 
-    t0, tau, c_asym = float(popt[0]), float(popt[1]), float(popt[2])
+    tt_all = np.arange(len(rel), dtype=float) / fs
+    tail_n = max(1, int(round(0.5 * fs)))
+
+    def _fit(tt_, yy_):
+        tmax = min(3.0, 0.6 * float(tt_[-1])) if len(tt_) else 3.0
+        tail_med = float(np.median(yy_[-tail_n:]))
+        lo_c = tail_med - 0.15 * amp
+        hi_c = tail_med + 0.15 * amp
+        try:
+            popt_, _ = curve_fit(_model, tt_, yy_, p0=[0.0, 1.0, tail_med],
+                                 bounds=([0.0, 0.05, lo_c], [tmax, 20.0, hi_c]),
+                                 maxfev=20000)
+        except Exception:
+            return None
+        return [float(popt_[0]), float(popt_[1]), float(popt_[2])]
+
+    def _model(tt_, t0_, tau_, c_):
+        return c_ + (i_blanch - c_) * np.exp(-np.clip(tt_ - t0_, 0.0, None) / tau_)
+
+    popt = _fit(tt_all, rel)
+    if popt is None:
+        return None
+
+    # 穩定後就停：找第一個連續 0.8 秒都在 C ± 5% 幅度內的位置，往後延 0.5 秒
+    k_hold = max(1, int(round(0.8 * fs)))
+    k_ext = max(1, int(round(0.5 * fs)))
+    tt = tt_all
+    for _ in range(2):
+        t0c, tauc, cc = popt
+        within = np.abs(rel - cc) <= 0.05 * amp
+        j_settle, run = None, 0
+        for j in range(len(rel)):
+            if within[j]:
+                run += 1
+                if run >= k_hold:
+                    j_settle = j - k_hold + 1
+                    break
+            else:
+                run = 0
+        if j_settle is None:
+            break
+        end = min(len(rel), j_settle + k_hold + k_ext)
+        if end >= len(rel) or end < max(int(1.0 * fs), int(0.15 * len(rel))):
+            break
+        rel_cut = rel[:end]
+        if float(np.std(rel_cut)) < 1e-9:
+            break
+        popt_new = _fit(tt[:end], rel_cut)
+        if popt_new is None:
+            break
+        rel, tt, popt = rel_cut, tt[:end], popt_new
+
+    t0, tau, c_asym = popt
     if not np.isfinite(tau) or tau <= 0 or tau > 20:
         return None
-
-    c_span = c_asym - y0
-    if abs(c_span) < 1e-6:
+    c_span = c_asym - i_blanch
+    if abs(c_span) < 0.05 * amp:
         return None
-    r = np.clip((rel - y0) / c_span, 0.0, 1.0)
-    r_fit = model(tt, t0, tau, c_asym)          # 原始亮度（畫在亮度軸上）
-    r_fit_norm = np.clip((r_fit - y0) / c_span, -0.5, 2.0)   # 同一條曲線的正規化版
-
+    r = np.clip((rel - i_blanch) / c_span, 0.0, 1.0)
+    r_fit = _model(tt, t0, tau, c_asym)
+    r_fit_norm = np.clip((r_fit - i_blanch) / c_span, -0.5, 2.0)
     ss_res = float(np.sum((rel - r_fit) ** 2))
     ss_tot = float(np.sum((rel - rel.mean()) ** 2))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
@@ -375,26 +444,31 @@ def recovery_curve(i_sig: np.ndarray, segs, fs: float) -> dict | None:
     return {
         "t": tt,
         "r": r,
-        "i_rel": rel,                    # 實際拿去擬合的那一段原始亮度（已剪尾、已對齊）
+        "i_rel": rel,
         "r_fit": r_fit,
         "r_fit_norm": r_fit_norm,
         "tau": tau,
-        "t0": t0,                        # 回血的實際起點（放開後幾秒才真的開始）
+        "t0": t0,
         "qcrt90": tau * np.log(10.0),
         "r2": r2,
         "i_base": i_base,
         "i_blanch": i_blanch,
-        "y0": y0,                        # 放開瞬間的亮度
-        "c_asym": c_asym,                # 回血完成後的亮度（自由擬合）
-        # 回血後的穩定亮度跟按壓前差多少（以壓白幅度為單位）
-        "baseline_shift": float((c_asym - i_base) / span),
+        "y0": i_blanch,
+        "c_asym": c_asym,
+        "baseline_shift": float((c_asym - i_base) / step),
+        "step": float(step),
+        "window_sec": float(len(rel) / fs),
     }
 
 
 def analyze_hand(path: str, cfg: dict = CFG, progress=None) -> dict:
-    """跑完一隻手（一個影片檔）的完整分析。"""
+    """跑完一隻手（一個影片檔）的完整分析；自動找按壓與放開時刻。"""
     v = read_video(path, cfg, progress=progress)
     fs = v["fps"]
+    sig = v["sig"]
+    t = v["t"]
+    n = len(t)
+
     if fs < cfg["min_fps"]:
         return {"ok": False, "reason": f"frame rate 只有 {fs:.0f} fps，"
                                        f"至少要 {cfg['min_fps']:.0f} fps 才抓得到脈波", **v}
@@ -403,110 +477,114 @@ def analyze_hand(path: str, cfg: dict = CFG, progress=None) -> dict:
                 "reason": f"整段有 {v['sat_bad']*100:.0f}% 的像素過曝或全黑（門檻 "
                           f"{cfg['sat_frac']*100:.0f}%），請調整遮光罩重拍",
                 **v}
-    have_sec = len(v["t"]) / fs
-    need_sec = cfg["rest_sec"] + cfg["press_sec"] + cfg["release_sec"]
-    # 硬底線：至少要留 3 秒回血段，否則 qCRT 一定量不出來
-    if have_sec < cfg["rest_sec"] + cfg["press_sec"] + 3.0:
-        msg = (f"影片只有 {have_sec:.0f} 秒，至少要 "
-               f"{cfg['rest_sec'] + cfg['press_sec'] + 3:.0f} 秒"
-               f"（SOP 是 15 + 5 + 10 = 30 秒）")
-        # 短片也要先看「按壓方向對不對」，否則使用者會用同一個習慣重拍一次
-        try:
-            _p0, _p1 = detect_press(v["t"], v["sig"], cfg)
-            _base = float(np.median(v["sig"][: max(int(3 * fs), 3)]))
-            _pm = float(np.median(v["sig"][_p0:_p1])) if _p1 > _p0 else _base
-            if _base > 1e-6 and _pm < 0.90 * _base:
-                msg += ("；而且偵測到的「按壓」比開頭還暗——"
-                        "看起來錄影一開始手指就已經壓著了（缺「未按壓」的 15 秒基準）")
-            elif _base > 1e-6:
-                _depth = abs(_pm - _base) / _base
-                if _depth < 0.03:
-                    msg += (f"；而且整段亮度只變了 {_depth*100:.1f}%，"
-                            f"完全沒有出現「變白」的按壓——這支影片裡沒有按壓事件，"
-                            f"qCRT 無從計算")
-        except Exception:
-            pass
-        return {"ok": False, "reason": msg, **v}
-    short_release = have_sec < need_sec - 0.3
 
-    press = detect_press(v["t"], v["sig"], cfg)
-    segs = split_segments(v["t"], v["sig"], press, cfg)
-    pi = perfusion_index(v["sig"][segs[0]], fs, cfg)
-    rec = recovery_curve(v["sig"], segs, fs)
+    have_sec = n / fs
+    if have_sec < 6.0:
+        return {"ok": False,
+                "reason": f"影片只有 {have_sec:.1f} 秒，太短了：至少要 6 秒"
+                          f"（先輕放幾秒 → 壓一次 → 放開後再錄 1.5 秒以上；建議整段 15–30 秒）。",
+                **v}
+
+    det = _detect_press_detail(t, sig, cfg)
+    if det is None:
+        # 給方向性的提示：只看到變暗事件 vs 完全沒有事件
+        x = medfilt(sig, kernel_size=(max(3, int(round(0.4 * fs)) | 1),))
+        base = float(np.median(x[: max(int(3 * fs), 3)]))
+        d = x - base
+        dark = float(-d.min()) if d.size else 0.0
+        bright = float(d.max()) if d.size else 0.0
+        if base > 1e-6 and dark > 0.03 * base and dark > 1.5 * bright:
+            hint = ("只看到「變暗」的事件。壓白在物理上會變亮（血被擠走→更透光），所以可能是："
+                    "① 錄影開始前手指就已經壓著（缺未按壓的基準）；② 壓與放的順序反了；③ 中途光線變了。")
+        else:
+            hint = ("請確認：① 手指完整蓋住鏡頭與閃光燈、不漏光；"
+                    "② 有真的把指尖壓到發白（整台裝置放秤上歸零，用指尖往下壓到 500 g）；"
+                    "③ 壓完後放開，手指留在原位。")
+        return {"ok": False, "reason": f"偵測不到壓白事件：亮度沒有明顯變亮。{hint}", **v}
+
+    press = (det["p0"], det["p1"])
+    segs = split_segments(t, sig, press, cfg)
+    rest_sec_avail = float(press[0] - segs[0].start) / fs
+    if rest_sec_avail < 3.0:
+        return {"ok": False,
+                "reason": f"按壓前只有 {rest_sec_avail:.1f} 秒的靜止段，至少要 3 秒"
+                          f"（建議 10 秒以上，PI 會比較穩）。",
+                "press": press, **v}
+    rel_avail = float(n - press[1]) / fs
+    if rel_avail < 1.5:
+        return {"ok": False,
+                "reason": f"放開後只有 {rel_avail:.1f} 秒的影片，至少要 1.5 秒的回血畫面"
+                          f"（建議放開後再錄 8–10 秒）。",
+                "press": press, **v}
+
+    pi = perfusion_index(sig[segs[0]], fs, cfg)
+    rec = recovery_curve(sig, segs, fs, i_base=det["base"], i_blanch=det["plateau"])
 
     if not np.isfinite(pi["pi"]) or pi["pi"] < 0.05:
         return {"ok": False, "reason": "AC 幾乎是 0，訊號太弱（可能沒對到鏡頭或遮光不足）",
                 "press": press, "pi": pi, **v}
     if rec is None:
-        return {"ok": False, "reason": "回血曲線擬合失敗（放開後訊號沒有單調回到基準）",
+        return {"ok": False,
+                "reason": "回血曲線擬合失敗（放開後亮度沒有朝基準回復，或回血段太短）",
                 "press": press, "pi": pi, **v}
-    # 壓白幅度太小 → 根本沒有壓到（只是訊號起伏）
+
     span_frac = abs(rec["i_base"] - rec["i_blanch"]) / max(1e-9, rec["i_base"])
     if span_frac < 0.03:
         return {"ok": False,
                 "reason": f"偵測不到明顯的壓白（亮度只變了 {span_frac*100:.1f}%）。"
-                          f"通常是沒壓到指甲、針筒沒壓到紅線，或壓了但沒有遮光。",
+                          f"通常是沒壓到指尖發白（整台裝置放秤上歸零、指尖壓到 500 g），或壓了但沒有遮光。",
                 "press": press, "pi": pi, "recovery": rec, **v}
 
-    # qCRT90 落在錄影範圍外 = 回血還沒結束，只能給下限
-    rel_sec = (len(v["t"]) - press[1]) / fs
+    rel_sec = rel_avail
     rec["rel_sec"] = float(rel_sec)
     rec["censored"] = bool(rec["qcrt90"] > 0.9 * rel_sec)
 
     if rec["r2"] < 0.60:
         return {"ok": False,
-                "reason": f"回血曲線不平順（R² = {rec['r2']:.2f}）：放開後亮度不是單調回升，"
-                          f"通常是指還沒回到定位就抽手、或遮光罩漏光",
+                "reason": f"回血曲線不平順（R² = {rec['r2']:.2f}）：放開後亮度不是單純的回復曲線，"
+                          f"通常是指尖在放開後移動、或遮光罩漏光。可看「回血曲線」圖確認。",
                 "press": press, "pi": pi, "recovery": rec, **v}
 
-    # 非致命提醒：不影響數字，但現場值得看一眼
     warn = []
-    press_sec = (press[1] - press[0]) / fs
-    if not (3.0 <= press_sec <= 7.5):
-        warn.append(f"自動偵測的按壓時間是 {press_sec:.1f} 秒，SOP 是 5 秒；"
-                    f"若數字怪異請手動指定按壓區間。")
+    press_sec = float(press[1] - press[0]) / fs
+    if not (2.0 <= press_sec <= 10.0):
+        warn.append(f"自動偵測的按壓時間是 {press_sec:.1f} 秒（建議 2–10 秒，不必抓準 5 秒）。")
+    if rest_sec_avail < 8.0:
+        warn.append(f"按壓前的靜止段只有 {rest_sec_avail:.1f} 秒（建議 10 秒以上，PI 會比較穩）。")
     if pi["hr"] is None:
         warn.append("抓不到穩定心跳，PI 可能被雜訊干擾。")
     elif pi.get("beat_cv") is not None and pi["beat_cv"] > 0.25:
         warn.append(f"心跳間隔忽長忽短（變異係數 {pi['beat_cv']:.2f}）："
-                    f"這段抓到的不是穩定脈波，PI 會偏高，請對照血氧機的 PI。")
-    if short_release:
-        warn.append(f"回血段只有 {have_sec - press[1]/fs:.1f} 秒（SOP 要 10 秒），"
-                    f"qCRT 只看到前段，數字偏小、可信度低。")
+                    f"這段抓到的可能不是穩定脈波，PI 請對照血氧機的 PI。")
+    if rel_sec < 5.0:
+        warn.append(f"放開後只錄了 {rel_sec:.1f} 秒（qCRT 建議至少 8–10 秒）。")
     if rec.get("censored"):
-        warn.append(f"回血在 {rel_sec:.0f} 秒時還沒回到 9 成（擬合說要 {rec['qcrt90']:.0f} 秒）："
-                    f"qCRT90 只能當下限，建議把回血段拉到 20 秒，或壓小力一點。")
+        warn.append(f"回血在 {rel_sec:.1f} 秒時還沒回到 9 成（擬合估計需 {rec['qcrt90']:.0f} 秒）："
+                    f"qCRT90 只能當下限，建議回血段拉到 15–20 秒，或壓小力一點。")
 
-    # 物理事實：把血擠掉只會讓組織更透光 → 按壓一定變亮（反射式、透射式都一樣）。
-    # 若「偵測到的按壓」比前段基準還暗，幾乎都是錄影結構錯了，不是訊號不好：
-    #   ① 錄影一開始手指就已經壓著了 → 沒有「未按壓」的基準
-    #   ② 按壓與放開的順序錄反了（先放開、才壓下去）
-    #   ③ 中途光源或曝光變了
     step_signed = rec["i_blanch"] - rec["i_base"]
     blanch_frac = abs(step_signed) / max(1e-9, rec["i_base"])
     if step_signed < -0.10 * rec["i_base"]:
         warn.insert(0,
                     f"偵測到的「按壓」比前段基準還暗 {blanch_frac*100:.0f}%，"
-                    f"但壓白在物理上一定變亮（血被擠走→更透光）。"
-                    f"這一組數字請直接丟掉，通常是："
-                    f"① 錄影一開始手指就已經壓著（缺「未按壓」的 15 秒基準）；"
-                    f"② 按壓與放開的順序錄反了；③ 中途光源／曝光變了。"
-                    f"請照 SOP 重拍：前 15 秒輕放不壓 → 針筒壓 5 秒 → 抽起後 10 秒。")
+                    f"但壓白在物理上一定變亮。這一組數字請直接丟掉，請照新做法重拍："
+                    f"先輕放幾秒 → 指尖壓到秤讀數 500 g → 放開並讓手指留在原位。")
     elif blanch_frac > 0.60:
-        warn.append(
-            f"按壓時亮度變化 {blanch_frac*100:.0f}%，比血流能造成的還大，"
-            f"可能同時有位移或漏光；回血曲線請保守看待。")
+        warn.append(f"按壓時亮度變化 {blanch_frac*100:.0f}%，比血流能造成的還大，"
+                    f"可能同時有位移或漏光；回血曲線請保守看待。")
     if abs(rec["baseline_shift"]) > 0.25:
-        warn.append(
-            f"回血後的亮度與按壓前差 {rec['baseline_shift']*100:+.0f}% 的壓白幅度，"
-            f"手指放開後停在不同的位置；PI 沒問題，qCRT 請重拍一次。")
+        warn.append(f"回血後的穩定亮度與按壓前差 {rec['baseline_shift']*100:+.0f}% 的壓白幅度，"
+                    f"放開後手指可能停在不同的位置；PI 沒問題，qCRT 建議重拍一次。")
 
     return {"ok": True, "reason": "", "warn": warn,
             "press": press, "segs": segs, "pi": pi, "recovery": rec,
             "quality": {
                 "blanch_frac": float(blanch_frac),
                 "baseline_shift": float(rec["baseline_shift"]),
-                "release_sec": float(have_sec - press[1] / fs),
+                "release_sec": float(rel_sec),
+                "press_sec": float(press_sec),
+                "rest_sec": float(rest_sec_avail),
+                "window_sec": float(rec.get("window_sec", rel_sec)),
             },
             **v}
 
